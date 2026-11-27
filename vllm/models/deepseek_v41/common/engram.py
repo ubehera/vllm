@@ -511,19 +511,48 @@ def _engram_head_shard_weight_loader(
     assert shard.shape == param.shape, (
         f"engram shard {tuple(shard.shape)} does not fit param {tuple(param.shape)}"
     )
-    if (
-        max_copy_bytes is not None
-        and param.is_cuda
-        and not param.is_contiguous()
-        and shard.device.type == "cpu"
-    ):
-        # PyTorch may stage CPU-to-strided-CUDA copies in device memory.
-        rows = max(1, max_copy_bytes // (param.shape[1] * param.element_size()))
-        for first in range(0, part_rows, rows):
-            part = slice(first, first + rows)
-            param.data[part].copy_(shard[part])
-    else:
-        param.data.copy_(shard)
+    _copy_rows_to_device(param.data, shard, max_copy_bytes=max_copy_bytes)
+
+
+# Bounce-buffer size for host-to-device Engram shard copies.
+_ENGRAM_COPY_CHUNK_BYTES = 256 << 20
+
+
+def _copy_rows_to_device(
+    dst: torch.Tensor, src: torch.Tensor, *, max_copy_bytes: int | None = None
+) -> None:
+    """Copy a host tensor to the device in row chunks through a pinned buffer.
+
+    The checkpoint tensor is a read-only mmap of the safetensors file, and one
+    Engram shard is a single multi-GB slice. A direct copy_ makes the CUDA driver
+    long-term pin those page-cache pages for the DMA; pages in ZONE_MOVABLE must
+    first be migrated out one at a time, which on GB10 (unified memory, a
+    fragmented Normal zone) ran at ~5 MB/s for a 12.3 GB shard. Staging through
+    one pinned buffer reads the page cache with ordinary CPU loads and DMAs from
+    memory that is already pinned (~58 GB/s each on GB10). Host destinations
+    (CPU-offloaded tables) keep the plain copy.
+
+    PyTorch may stage a CPU-to-strided-CUDA copy in device memory, so a
+    non-contiguous destination with ``max_copy_bytes`` (the Engram pool's
+    split tables) also caps each chunk at that many bytes, as upstream does.
+    """
+    if dst.device.type != "cuda" or src.device.type != "cpu" or src.dim() == 0:
+        dst.copy_(src)
+        return
+    chunk_bytes = _ENGRAM_COPY_CHUNK_BYTES
+    if max_copy_bytes is not None and not dst.is_contiguous():
+        chunk_bytes = min(chunk_bytes, max_copy_bytes)
+    row_bytes = max(1, src[0].numel() * src.element_size())
+    rows = max(1, chunk_bytes // row_bytes)
+    if src.shape[0] <= rows:
+        dst.copy_(src)
+        return
+    bounce = torch.empty((rows, *src.shape[1:]), dtype=src.dtype, pin_memory=True)
+    for start in range(0, src.shape[0], rows):
+        n = min(rows, src.shape[0] - start)
+        bounce[:n].copy_(src[start : start + n])
+        # Blocking copy: the buffer is reused only after the DMA completed.
+        dst[start : start + n].copy_(bounce[:n], non_blocking=False)
 
 
 # Branching on SORTED at runtime intermittently crashes Triton 3.8's
