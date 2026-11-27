@@ -51,11 +51,7 @@ def _with_roce(monkeypatch, comm) -> None:
 
 
 def _sync_output() -> ModelRunnerOutput:
-    return ModelRunnerOutput(
-        req_ids=["r0"],
-        req_id_to_index={"r0": 0},
-        sampled_token_ids=[[1]],
-    )
+    return ModelRunnerOutput(req_ids=["r0"], sampled_token_ids=[[1]])
 
 
 def test_sync_output_is_checked_immediately(monkeypatch):
@@ -128,11 +124,33 @@ def test_sample_tokens_runs_the_check(monkeypatch):
     comm = _roce_comm()
     _with_roce(monkeypatch, comm)
     worker = Worker.__new__(Worker)  # no GPU, no init
+    worker.iteration_timer = None
     output = _sync_output()
     worker.model_runner = Mock()
     worker.model_runner.sample_tokens.return_value = output
     assert worker.sample_tokens(None) is output
     comm.check_health.assert_called_once_with()
+
+
+def test_iteration_timing_keeps_the_check_on_an_async_output(monkeypatch):
+    trace: list[str] = []
+    comm = _roce_comm()
+    comm.check_health.side_effect = lambda: trace.append("check")
+    _with_roce(monkeypatch, comm)
+    result = _sync_output()
+    records = [object()]
+    worker = Worker.__new__(Worker)  # no GPU, no init
+    worker.iteration_timer = Mock()
+    worker.iteration_timer.take_ready.return_value = records
+    worker.model_runner = Mock()
+    worker.model_runner.sample_tokens.return_value = _AsyncOutput(result, trace)
+    # The timing wrapper is outermost; the check still follows the host copy.
+    timed = worker.sample_tokens(None)
+    worker.iteration_timer.finish.assert_called_once_with()
+    assert trace == []
+    assert timed.get_output() is result
+    assert trace == ["get_output", "check"]
+    assert result.iteration_records is records
 
 
 def _execute_model(monkeypatch, *, last_pp_rank: bool, result):
@@ -149,11 +167,17 @@ def _execute_model(monkeypatch, *, last_pp_rank: bool, result):
             ),
         ),
         use_v2_model_runner=False,
-        model_runner=SimpleNamespace(execute_model=lambda *args: result),
+        model_runner=SimpleNamespace(
+            execute_model=lambda *args: result, is_pooling_model=False
+        ),
         annotate_profile=lambda scheduler_output: nullcontext(),
+        iteration_timer=None,
+        _pp_transport=None,
         _pp_send_work=[],
     )
-    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=4)
+    scheduler_output = SimpleNamespace(
+        total_num_scheduled_tokens=4, iteration_details=None
+    )
     return Worker.execute_model(worker, scheduler_output)
 
 
