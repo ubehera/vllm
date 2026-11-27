@@ -39,6 +39,18 @@ def _timing_event() -> torch.Event:
     return torch.Event(enable_timing=True)
 
 
+def _blocking_event() -> torch.Event:
+    """Create an event whose `synchronize()` sleeps until its work is done.
+
+    `torch.Event` accepts `blocking=True` but ignores it, so on CUDA its
+    `synchronize()` busy-polls the driver on a full core for as long as the
+    copy is in flight. `torch.cuda.Event` honors the flag.
+    """
+    if current_platform.is_cuda_alike():
+        return torch.cuda.Event(blocking=True)
+    return torch.Event(blocking=True)
+
+
 @dataclass(slots=True)
 class StepTimingEvents:
     forward_start: torch.Event = field(default_factory=_timing_event)
@@ -137,7 +149,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
-        self.copy_event = torch.Event(blocking=True)
+        self.copy_event = _blocking_event()
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
         if check_ep_fault:
@@ -258,7 +270,7 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
         self.model_runner_output = model_runner_output
         self.pooler_output = pooler_output
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
-        self.copy_event = torch.Event(blocking=True)
+        self.copy_event = _blocking_event()
 
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
@@ -305,6 +317,10 @@ def new_d2h_stream(device: torch.device | int | None = None) -> torch.Stream:
     first (see `conf_compute_utils.new_external_d2h_stream()`).
     """
     if not current_platform.is_confidential_compute():
+        if current_platform.is_cuda_alike():
+            # The blocking copy events are CUDA events (see `_blocking_event()`),
+            # which must be recorded on a CUDA stream.
+            return torch.cuda.Stream(device)
         return torch.Stream(device)
     from vllm.v1.conf_compute_utils import new_external_d2h_stream
 
